@@ -17,6 +17,9 @@
 //! 逐层 source-over 叠加（覆盖率 = 1-∏(1-α)）形成平滑衰减裙边。
 //! macOS 把壳层画成叠放的 CAShapeLayer，Windows 按同一剖面逐像素填充，
 //! [`composite_pixel`] 的合成模型与 CA 的 source-over 逐层合成一致。
+//! 唯一的平台差是描边边缘：CA 对每条描边自带抗锯齿，逐像素填充默认
+//! 按像素中心硬采样，所以 [`coverage`] 在每层壳缘铺了 [`EDGE_FEATHER`]
+//! 宽的线性斜坡，模拟同等的 1px 软边（圆弧角不再呈阶梯锯齿）。
 
 /// 脊线距窗口边缘的内缩量（pt）。只被平台绘制器消费（单测不引用），
 /// 豁免 Linux 全部构建形态的死代码告警。
@@ -32,6 +35,13 @@ pub(crate) const GLOW_RGB: (f64, f64, f64) = (56.0, 150.0, 255.0);
 
 /// 亮芯颜色 `rgba(130, 195, 255)`。透明度由壳层剖面给出。
 pub(crate) const CORE_RGB: (f64, f64, f64) = (130.0, 195.0, 255.0);
+
+/// 壳缘羽化带宽度（物理像素）。`coverage` 在每层壳的边界铺这么宽的线性
+/// 斜坡，等价于 CA 描边的 1px 抗锯齿——否则逐像素硬采样会把圆弧角画成
+/// 阶梯锯齿、壳层交界处出现硬环。只被 Windows 填充器与单测消费，豁免
+/// 其余平台的死代码告警。
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) const EDGE_FEATHER: f64 = 1.0;
 
 /// 外层光晕壳层剖面：(描边全宽 pt, 单层 alpha)，由外到内。
 /// 7 层低透明度叠出大半径弥散裙边，模拟 blur(18px) 的高斯衰减。
@@ -57,18 +67,23 @@ pub(crate) const CORE_SHELLS: [(f64, f64); 7] = [
     (2.0, 0.4),
 ];
 
-/// 距脊线 `|sd|` 处某族壳层的累计覆盖率：所有宽到盖住该处的壳层
-/// source-over 叠加 = 1-∏(1-α)。壳层由外到内排列，宽到窄，一旦
-/// 盖不住即可提前收工。
+/// 距脊线 `|sd|` 处某族壳层的累计覆盖率：所有盖住该处的壳层
+/// source-over 叠加 = 1-∏(1-α·ramp)。壳层由外到内排列，宽到窄，
+/// 斜坡归零即可提前收工。
+///
+/// 每层壳在自己的边界 `width/2` 处铺 [`EDGE_FEATHER`] 宽的线性斜坡
+/// （壳内满覆盖、斜坡中点半覆盖、壳外归零），替代布尔硬切——
+/// 逐像素填充由此获得与 CA 描边抗锯齿等效的 1px 软边。
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(crate) fn coverage(sd: f64, shells: &[(f64, f64)]) -> f64 {
     let sd = sd.abs();
     let mut miss = 1.0_f64;
     for (width, alpha) in shells {
-        if width / 2.0 < sd {
+        let ramp = (width / 2.0 - sd + EDGE_FEATHER / 2.0).clamp(0.0, 1.0);
+        if ramp <= 0.0 {
             break;
         }
-        miss *= 1.0 - alpha;
+        miss *= 1.0 - alpha * ramp;
     }
     1.0 - miss
 }
@@ -146,7 +161,12 @@ mod tests {
     fn coverage_is_symmetric_and_fades_to_zero() {
         for shells in [&GLOW_SHELLS[..], &CORE_SHELLS[..]] {
             let outermost = shells[0].0 / 2.0;
-            assert_eq!(coverage(outermost + 0.01, shells), 0.0, "裙边外必须归零");
+            // 羽化带半宽（EDGE_FEATHER/2）之外才归零。
+            assert_eq!(
+                coverage(outermost + EDGE_FEATHER / 2.0 + 0.01, shells),
+                0.0,
+                "裙边外必须归零"
+            );
             assert_eq!(coverage(1000.0, shells), 0.0);
             let left = coverage(-3.0, shells);
             let right = coverage(3.0, shells);
@@ -163,11 +183,25 @@ mod tests {
 
     #[test]
     fn coverage_matches_explicit_source_over_product() {
-        // 手工展开一层：覆盖处 = 1-(1-0.2)(1-0.5) = 0.6。
+        // 两壳全盖住（斜坡内满覆盖）：1-(1-0.2)(1-0.5) = 0.6。
         let shells = [(10.0, 0.2), (4.0, 0.5)];
-        assert!((coverage(2.0, shells.as_slice()) - 0.6).abs() < 1e-12);
-        // 只有外层够得着。
+        assert!((coverage(1.5, shells.as_slice()) - 0.6).abs() < 1e-12);
+        // 内壳边界中点（ramp=0.5）：1-(1-0.2)(1-0.5×0.5) = 0.4。
+        assert!((coverage(2.0, shells.as_slice()) - 0.4).abs() < 1e-12);
+        // 只有外层够得着（内壳斜坡已归零）。
         assert!((coverage(3.0, shells.as_slice()) - 0.2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn coverage_feathers_shell_edges_over_one_pixel() {
+        // 单壳宽 10 → 边界在 |sd|=5；EDGE_FEATHER=1 的线性斜坡：
+        // 壳内满覆盖 0.5，斜坡中点 0.25，斜坡外归零。
+        let shells = [(10.0, 0.5)];
+        assert!((coverage(4.5, &shells) - 0.5).abs() < 1e-12, "壳内满覆盖");
+        assert!((coverage(4.6, &shells) - 0.45).abs() < 1e-12, "斜坡内侧");
+        assert!((coverage(5.0, &shells) - 0.25).abs() < 1e-12, "斜坡中点");
+        assert!((coverage(5.4, &shells) - 0.05).abs() < 1e-12, "斜坡外侧");
+        assert_eq!(coverage(5.51, &shells), 0.0, "斜坡外归零");
     }
 
     #[test]

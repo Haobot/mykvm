@@ -622,8 +622,10 @@ mod windows_imp {
 
     /// 把双层光晕描边画进 `pixels`（width × height，premultiplied BGRA，
     /// top-down）。几何与合成见 [`glow`]：内缩 [`glow::SPINE_INSET`] 的
-    /// 圆角矩形是两族壳层的共同脊线，逐像素按到脊线的距离叠壳层覆盖率，
-    /// 亮芯 over 光晕合成，`pulse` 整体缩放透明度。覆盖足迹不随脉冲变，
+    /// 圆角矩形是两族壳层的共同脊线，逐像素按到脊线的距离叠壳层覆盖率
+    /// （[`glow::coverage`] 的壳缘 1px 羽化对齐 CA 描边抗锯齿，圆弧角
+    /// 不呈阶梯锯齿），亮芯 over 光晕合成，`pulse` 整体缩放透明度。
+    /// 覆盖足迹不随脉冲变，
     /// 足迹外的像素始终不动（DIB 初始为零）；足迹内逐帧覆写，零脉冲会
     /// 把上一帧清干净。
     fn paint_glow(pixels: &mut [u32], width: i32, height: i32, scale: f64, pulse: f64) {
